@@ -392,6 +392,9 @@ def compute_output_denoised_counts_reports_metrics(
             os.environ["OUTPUT_FILE"] = os.path.abspath(os.path.join(os.getcwd(), fpr_output_filename))
             if args.truth_file is not None:
                 os.environ["TRUTH_FILE"] = os.path.abspath(os.path.join(os.getcwd(), args.truth_file))
+            # Machine-readable summary metrics, written by the report from the
+            # same numbers it renders.  Sits next to the legacy _metrics.csv.
+            os.environ["METRICS_JSON_FILE"] = os.path.join(file_dir, file_name + name_suffix + "_metrics.json")
             html_report_file = os.path.join(file_dir, file_name + name_suffix + "_report.html")
             run_notebook_make_html(
                 file=os.path.abspath(os.path.join(os.path.dirname(__file__), "report.ipynb")),

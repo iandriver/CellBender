@@ -5,3 +5,4 @@ include requirements-rtd.txt
 include requirements-dev.txt
 include cellbender/VERSION.txt
 include cellbender/remove_background/report.ipynb
+include cellbender/remove_background/metrics_schema.json

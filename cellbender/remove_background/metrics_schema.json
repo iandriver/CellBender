@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/broadinstitute/CellBender/cellbender/remove_background/metrics_schema.json",
+  "title": "CellBender remove-background summary metrics",
+  "description": "Machine-readable summary statistics for a single `cellbender remove-background` run, written as `<output>_metrics.json`. Designed for automated QC gating and multi-sample cohort comparison. The legacy headerless `<output>_metrics.csv` remains unchanged; this JSON is the recommended structured surface.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_metadata",
+    "counts",
+    "cells",
+    "convergence",
+    "removal_vs_expectation",
+    "per_gene",
+    "warnings"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "description": "Semantic version of this metrics schema. Pipelines should pin a major version.",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "examples": ["1.0"]
+    },
+
+    "run_metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cellbender_version",
+        "timestamp",
+        "input_file",
+        "output_file",
+        "model",
+        "cohort_mode",
+        "target_fpr",
+        "epochs_trained",
+        "fraction_data_used_for_testing"
+      ],
+      "properties": {
+        "cellbender_version": {"type": "string", "description": "Value of cellbender.base_cli.get_version()."},
+        "timestamp": {"type": "string", "format": "date-time", "description": "ISO 8601 local time the metrics were written."},
+        "input_file": {"type": "string", "description": "Basename of the raw input h5/matrix."},
+        "output_file": {"type": "string", "description": "Basename of the CellBender output h5 these metrics describe."},
+        "model": {"type": ["string", "null"], "description": "Model variant used (e.g. 'full', 'ambient', 'swapping', 'naive'); null if not recorded in the output.", "examples": ["full"]},
+        "cohort_mode": {"type": "boolean", "description": "True when no scalar FPR target was set (target_false_positive_rate is non-float)."},
+        "target_fpr": {"type": ["number", "null"], "description": "Target false positive rate. Null in cohort_mode. Never the sentinel string used in the CSV.", "minimum": 0, "maximum": 1},
+        "epochs_trained": {"type": ["integer", "null"], "description": "Final training epoch (learning_curve_train_epoch[-1]); null if no learning curve was recorded.", "minimum": 0},
+        "fraction_data_used_for_testing": {"type": ["number", "null"], "description": "Held-out fraction (1 - TRAINING_FRACTION).", "minimum": 0, "maximum": 1}
+      }
+    },
+
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Dataset-wide count totals. Superset of today's CSV count metrics.",
+      "required": [
+        "total_raw_counts",
+        "total_output_counts",
+        "total_counts_removed",
+        "fraction_counts_removed",
+        "total_raw_counts_in_cells",
+        "total_counts_removed_from_cells",
+        "fraction_counts_removed_from_cells",
+        "average_counts_removed_per_cell"
+      ],
+      "properties": {
+        "total_raw_counts": {"type": "number", "minimum": 0},
+        "total_output_counts": {"type": "number", "minimum": 0},
+        "total_counts_removed": {"type": "number"},
+        "fraction_counts_removed": {"type": "number", "minimum": 0, "maximum": 1},
+        "total_raw_counts_in_cells": {"type": "number", "minimum": 0},
+        "total_counts_removed_from_cells": {"type": "number"},
+        "fraction_counts_removed_from_cells": {"type": "number"},
+        "average_counts_removed_per_cell": {"type": "number"}
+      }
+    },
+
+    "cells": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Cell-calling outcomes. found_cells = barcodes with cell_probability >= CELL_PROB_CUTOFF.",
+      "required": [
+        "expected_cells",
+        "found_cells",
+        "found_empties",
+        "output_average_counts_per_cell",
+        "ratio_of_found_cells_to_expected_cells",
+        "fraction_of_analyzed_droplets_that_are_nonempty"
+      ],
+      "properties": {
+        "expected_cells": {"type": ["integer", "null"], "description": "Prior expected_cells; null if not provided/inferred.", "minimum": 0},
+        "found_cells": {"type": "integer", "minimum": 0},
+        "found_empties": {"type": "integer", "minimum": 0},
+        "output_average_counts_per_cell": {"type": "number"},
+        "ratio_of_found_cells_to_expected_cells": {"type": ["number", "null"], "description": "found_cells / expected_cells; null when expected_cells is null."},
+        "fraction_of_analyzed_droplets_that_are_nonempty": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+
+    "convergence": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Learning-curve convergence assessment. When computed is false (ambient-only run, short run, or no learning curve), all other fields are null.",
+      "required": ["computed", "convergence_indicator", "overall_change_in_train_elbo", "final_train_elbo", "final_test_elbo", "checks", "verdict"],
+      "properties": {
+        "computed": {"type": "boolean"},
+        "convergence_indicator": {"type": ["number", "null"], "description": "Mean |ELBO step| over last 3 epochs / std of last 20. Null when <20 training epochs (where the CSV emits a sentinel string)."},
+        "overall_change_in_train_elbo": {"type": ["number", "null"], "description": "train_elbo[-1] - train_elbo[0]."},
+        "final_train_elbo": {"type": ["number", "null"]},
+        "final_test_elbo": {"type": ["number", "null"]},
+        "checks": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Boolean diagnostics from assess_learning_curve. All null when computed is false.",
+          "required": [
+            "large_spikes_in_train_elbo",
+            "large_deviation_in_train_elbo",
+            "low_end_in_train_elbo",
+            "non_monotonic_train_elbo",
+            "backtracking_train_elbo",
+            "backtracking_epoch",
+            "runaway_test_elbo",
+            "non_convergence_train_elbo"
+          ],
+          "properties": {
+            "large_spikes_in_train_elbo": {"type": ["boolean", "null"]},
+            "large_deviation_in_train_elbo": {"type": ["boolean", "null"]},
+            "low_end_in_train_elbo": {"type": ["boolean", "null"]},
+            "non_monotonic_train_elbo": {"type": ["boolean", "null"]},
+            "backtracking_train_elbo": {"type": ["boolean", "null"]},
+            "backtracking_epoch": {"type": ["integer", "null"], "description": "Epoch of worst windowed back-tracking; null unless backtracking_train_elbo is true."},
+            "runaway_test_elbo": {"type": ["boolean", "null"]},
+            "non_convergence_train_elbo": {"type": ["boolean", "null"]}
+          }
+        },
+        "verdict": {
+          "type": ["string", "null"],
+          "description": "Overall learning-curve summary verdict.",
+          "enum": ["normal", "unusual", "slightly_unusual", "non_convergence", null]
+        }
+      }
+    },
+
+    "removal_vs_expectation": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "description": "Comparison of actual removal to a naive ambient-based expectation (from assess_overall_count_removal). Null if the assessment could not be performed (e.g. the whole dataset was included in --total-droplets-included).",
+      "required": ["removed_percentage", "expected_percentage", "estimated_ambient_per_droplet", "agreement"],
+      "properties": {
+        "removed_percentage": {"type": "number", "description": "Actual % of counts removed from non-empty droplets."},
+        "expected_percentage": {"type": "number", "description": "Naive expected % removed (includes target_fpr when not in cohort_mode)."},
+        "estimated_ambient_per_droplet": {"type": "number", "description": "exp(empty_droplet_size_lognormal_loc)."},
+        "agreement": {
+          "type": "string",
+          "description": "Qualitative agreement bucket derived from |expected - actual|.",
+          "enum": ["great", "decent", "slightly_low", "slightly_high", "too_high", "too_low"]
+        }
+      }
+    },
+
+    "per_gene": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "description": "Per-gene removal diagnostics (from assess_count_removal_per_gene). Null if the assessment could not be performed.",
+      "required": [
+        "ambient_correlation_pearson_r",
+        "meets_expectation",
+        "n_genes_analyzed",
+        "n_genes_high_removal",
+        "high_removal_genes",
+        "top_removed_genes"
+      ],
+      "properties": {
+        "ambient_correlation_pearson_r": {"type": ["number", "null"], "description": "Pearson r between log approximate ambient profile and log per-gene removal.", "minimum": -1, "maximum": 1},
+        "meets_expectation": {"type": ["boolean", "null"], "description": "ambient_correlation_pearson_r > r_squared_cutoff (0.5)."},
+        "n_genes_analyzed": {"type": "integer", "minimum": 0, "description": "Count of genes with cellbender_analyzed == True."},
+        "n_genes_high_removal": {"type": "integer", "minimum": 0, "description": "Highly-expressed genes with fraction_removed > 0.8 above the count cutoff."},
+        "high_removal_genes": {
+          "type": "array",
+          "description": "Names of the n_genes_high_removal genes.",
+          "items": {"type": "string"}
+        },
+        "top_removed_genes": {
+          "type": "array",
+          "description": "Top genes by fraction removed (above the 90th-percentile raw-count cutoff), capped at 10. Mirrors the HTML report table.",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["gene", "n_raw", "n_removed", "fraction_removed"],
+            "properties": {
+              "gene": {"type": "string"},
+              "n_raw": {"type": "number", "minimum": 0},
+              "n_removed": {"type": "number"},
+              "fraction_removed": {"type": "number", "minimum": 0, "maximum": 1}
+            }
+          }
+        }
+      }
+    },
+
+    "warnings": {
+      "type": "array",
+      "description": "Structured replacement for the report's free-text warnings list. Gate on `code`, not `message`.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "severity", "message"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable machine-readable warning identifier.",
+            "enum": [
+              "removed_more_than_expected",
+              "removed_fewer_than_expected",
+              "short_run",
+              "large_spikes_in_train_elbo",
+              "large_deviation_in_train_elbo",
+              "low_end_in_train_elbo",
+              "non_monotonic_train_elbo",
+              "backtracking_train_elbo",
+              "runaway_test_elbo",
+              "non_convergence_train_elbo",
+              "per_gene_removal_ambient_mismatch",
+              "high_removal_gene",
+              "fpr_exceeds_target"
+            ]
+          },
+          "severity": {"type": "string", "enum": ["info", "warning"]},
+          "message": {"type": "string", "description": "Human-readable explanation (the original report prose)."},
+          "detail": {"type": ["string", "null"], "description": "Optional context, e.g. the gene name for high_removal_gene."}
+        }
+      }
+    }
+  }
+}

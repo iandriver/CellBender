@@ -5,18 +5,18 @@ import logging
 import os
 import shutil
 import subprocess
+import traceback
 import warnings
 from typing import Any, Dict
 
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy.sparse as sp
-import scipy.stats
 import torch
 from IPython.display import HTML, Markdown, display
 
 from cellbender.base_cli import get_version
-from cellbender.remove_background import consts
+from cellbender.remove_background import consts, report_metrics
 from cellbender.remove_background.downstream import (
     _load_anndata_from_input_and_decontx,
     load_anndata_from_input,
@@ -25,7 +25,20 @@ from cellbender.remove_background.downstream import (
 
 logger = logging.getLogger("cellbender")
 report_warnings: list[str] = []
+# Structured (machine-readable) version of report_warnings, used for the JSON
+# metrics output.  Each entry is {code, severity, message, detail}.
+structured_warnings: list[dict] = []
 TIMEOUT = 1200  # twenty minutes should always be way more than enough
+
+
+def _record_warnings(warnings: list[dict]):
+    """Append structured warnings, mirroring their messages into report_warnings
+    so the HTML 'Summary of warnings' section is unchanged."""
+    global report_warnings, structured_warnings
+    for w in warnings:
+        structured_warnings.append(w)
+        report_warnings.append(w["message"])
+
 
 # counteract an error when I run locally
 # https://stackoverflow.com/questions/53014306/error-15-initializing-libiomp5-dylib-but-found-libiomp5-dylib-already-initial
@@ -101,8 +114,17 @@ def generate_summary_plots(
 
     """
 
-    global report_warnings
+    global report_warnings, structured_warnings
     report_warnings = []
+    structured_warnings = []
+
+    # JSON metrics sections are accumulated as the report renders, then written
+    # to METRICS_JSON_FILE (set by run.py) so the JSON matches the HTML exactly.
+    metrics_sections: dict = {
+        "removal_vs_expectation": None,
+        "convergence": report_metrics._null_convergence(),
+        "per_gene": None,
+    }
 
     display(Markdown(f"### CellBender version {get_version()}"))
     display(Markdown(str(datetime.datetime.now()).split(".")[0]))
@@ -168,7 +190,9 @@ def generate_summary_plots(
 
     display(Markdown("## Examine how many counts were removed in total"))
     try:
-        assess_overall_count_removal(adata, raw_full_adata=raw_full_adata, out_key=out_key)
+        metrics_sections["removal_vs_expectation"] = assess_overall_count_removal(
+            adata, raw_full_adata=raw_full_adata, out_key=out_key
+        )
     except ValueError:
         display(
             Markdown(
@@ -181,14 +205,19 @@ def generate_summary_plots(
     # plot learning curve
     if out_key == "cellbender":
         try:
-            assess_learning_curve(adata)
+            metrics_sections["convergence"] = assess_learning_curve(adata)
         except Exception:
             pass
     else:
         display(Markdown("Skipping learning curve assessment."))
 
     # look at per-gene count removal
-    assess_count_removal_per_gene(adata, raw_full_adata=raw_full_adata, extended=dev_mode)
+    try:
+        metrics_sections["per_gene"] = assess_count_removal_per_gene(
+            adata, raw_full_adata=raw_full_adata, extended=dev_mode
+        )
+    except Exception:
+        logger.warning("Unable to assess per-gene count removal for metrics.")
 
     if dev_mode:
         display(Markdown("## Histograms of counts per cell for several genes"))
@@ -371,7 +400,7 @@ def generate_summary_plots(
         )
         if isinstance(adata.uns["target_false_positive_rate"][0], np.float64):
             if true_fpr > adata.uns["target_false_positive_rate"][0]:
-                report_warnings.append("FPR exceeds target FPR.")
+                _record_warnings([report_metrics._warning("fpr_exceeds_target", "warning", "FPR exceeds target FPR.")])
                 display(
                     Markdown(
                         f"WARNING: FPR of {true_fpr:.4f} exceeds target FPR of "
@@ -391,6 +420,32 @@ def generate_summary_plots(
         for warning in report_warnings:
             display(Markdown(warning))
 
+    # Write the machine-readable JSON metrics (same numbers as rendered above).
+    _write_metrics_json(adata, raw_full_adata, input_file, output_file, input_layer_key, out_key, metrics_sections)
+
+
+def _write_metrics_json(adata, raw_full_adata, input_file, output_file, input_layer_key, out_key, metrics_sections):
+    """Assemble structured metrics from the rendered sections and write JSON to
+    the path in the METRICS_JSON_FILE environment variable (set by run.py)."""
+    json_path = os.environ.get("METRICS_JSON_FILE")
+    if not json_path:
+        return
+    try:
+        metrics = report_metrics.assemble_summary_metrics(
+            run_metadata=report_metrics.compute_run_metadata(adata, input_file, output_file, out_key=out_key),
+            counts=report_metrics.compute_counts(adata, raw_full_adata, input_layer_key, out_key),
+            cells=report_metrics.compute_cells(adata, out_key),
+            convergence=metrics_sections["convergence"],
+            removal_vs_expectation=metrics_sections["removal_vs_expectation"],
+            per_gene=metrics_sections["per_gene"],
+            warnings=list(structured_warnings),
+        )
+        report_metrics.write_summary_metrics_json(metrics, json_path)
+        logger.info(f"Saved summary metrics as {json_path}")
+    except Exception:
+        logger.warning("Unable to write JSON summary metrics.")
+        logger.warning(traceback.format_exc())
+
 
 def plot_input_umi_curve(inputfile):
     adata = load_anndata_from_input(inputfile)
@@ -403,19 +458,20 @@ def plot_input_umi_curve(inputfile):
 
 
 def assess_overall_count_removal(adata, raw_full_adata, input_layer_key="raw", out_key="cellbender"):
-    global report_warnings
-    cells = adata.obs["cell_probability"] > 0.5
-    initial_counts = adata.layers[input_layer_key][cells.values].sum()
-    removed_counts = initial_counts - adata.layers[out_key][cells.values].sum()
-    removed_percentage = removed_counts / initial_counts * 100
+    """Render the overall count-removal section.  All numbers come from
+    report_metrics.compute_removal_vs_expectation so the HTML and the JSON
+    metrics cannot diverge.  Returns the JSON section dict."""
+    section, warnings, aux = report_metrics.compute_removal_vs_expectation(
+        adata, raw_full_adata, input_layer_key=input_layer_key, out_key=out_key
+    )
+    cells = aux["cells"]
+    removed_counts = aux["removed_counts"]
+    removed_percentage = section["removed_percentage"]
     print(f"removed {removed_counts:.0f} counts from non-empty droplets")
     print(f"removed {removed_percentage:.2f}% of the counts in non-empty droplets")
 
-    log_counts = np.log10(np.array(adata.layers[input_layer_key].sum(axis=1)).squeeze())
-    empty_log_counts = np.array(
-        raw_full_adata.X[[bc not in adata.obs_names for bc in raw_full_adata.obs_names]].sum(axis=1)
-    ).squeeze()
-    empty_log_counts = np.log10(empty_log_counts[empty_log_counts > consts.LOW_UMI_CUTOFF])
+    log_counts = aux["log_counts"]
+    empty_log_counts = aux["empty_log_counts"]
     bins = np.linspace(empty_log_counts.min(), log_counts.max(), 100)
     # binwidth = bins[1] - bins[0]
 
@@ -452,13 +508,11 @@ def assess_overall_count_removal(adata, raw_full_adata, input_layer_key="raw", o
     plt.xlabel("UMI counts per droplet")
     plt.show()
 
-    estimated_ambient_per_droplet = np.exp(adata.uns["empty_droplet_size_lognormal_loc"]).item()
-    expected_fraction_removed_from_cells = estimated_ambient_per_droplet * cells.sum() / initial_counts
-
-    fpr = adata.uns["target_false_positive_rate"].item()  # this is an np.ndarray with one element
-    cohort_mode = False
-    if not isinstance(fpr, float):
-        cohort_mode = True
+    estimated_ambient_per_droplet = section["estimated_ambient_per_droplet"]
+    expected_fraction_removed_from_cells = aux["expected_fraction_removed_from_cells"]
+    fpr = aux["fpr"]
+    cohort_mode = aux["cohort_mode"]
+    expected_percentage = section["expected_percentage"]
 
     print("Rough estimate of expectations based on nothing but the plot above:")
     print(f"roughly {estimated_ambient_per_droplet * cells.sum():.0f} noise counts should be in non-empty droplets")
@@ -467,13 +521,11 @@ def assess_overall_count_removal(adata, raw_full_adata, input_layer_key="raw", o
     )
 
     if not cohort_mode:
-        expected_percentage = (expected_fraction_removed_from_cells + fpr) * 100
         print(
             f"with a false positive rate [FPR] of {fpr * 100}%, we would expect to remove about "
             f"{expected_percentage:.2f}% of the counts in non-empty droplets"
         )
     else:
-        expected_percentage = expected_fraction_removed_from_cells * 100
         print(
             f"ran in cohort mode, so no false positive rate [FPR] target was set, "
             f"but we would still expect to remove about "
@@ -482,48 +534,52 @@ def assess_overall_count_removal(adata, raw_full_adata, input_layer_key="raw", o
 
     display(Markdown("\n"))
 
-    if np.abs(expected_percentage - removed_percentage) <= 0.5:
+    agreement = section["agreement"]
+    if agreement == "great":
         display(Markdown("It looks like the algorithm did a great job meeting that expectation."))
-    elif np.abs(expected_percentage - removed_percentage) <= 1:
+    elif agreement == "decent":
         display(Markdown("It looks like the algorithm did a decent job meeting that expectation."))
-    elif np.abs(expected_percentage - removed_percentage) <= 5:
-        if removed_percentage < expected_percentage:
-            display(
-                Markdown(
-                    "The algorithm removed a bit less than naive expectations "
-                    "would indicate, but this is likely okay.  If removal "
-                    "seems insufficient, the FPR can be increased."
-                )
+    elif agreement == "slightly_low":
+        display(
+            Markdown(
+                "The algorithm removed a bit less than naive expectations "
+                "would indicate, but this is likely okay.  If removal "
+                "seems insufficient, the FPR can be increased."
             )
-        else:
-            display(
-                Markdown(
-                    "The algorithm removed a bit more than naive expectations "
-                    "would indicate, but this is likely okay. Spot-check "
-                    "removal of a few top-removed genes as a QC measure. "
-                    "If less removal is desired, decrease the FPR."
-                )
+        )
+    elif agreement == "slightly_high":
+        display(
+            Markdown(
+                "The algorithm removed a bit more than naive expectations "
+                "would indicate, but this is likely okay. Spot-check "
+                "removal of a few top-removed genes as a QC measure. "
+                "If less removal is desired, decrease the FPR."
             )
-    elif removed_percentage - expected_percentage > 5:
+        )
+    elif agreement == "too_high":
         display(Markdown("The algorithm seems to have removed more overall counts than would be naively expected."))
-        report_warnings.append(
-            "Algorithm removed more counts overall than naive expectations.",
-        )
-    elif expected_percentage - removed_percentage > 5:
+    elif agreement == "too_low":
         display(Markdown("The algorithm seems to have removed fewer overall counts than would be naively expected."))
-        report_warnings.append(
-            "Algorithm removed fewer counts overall than naive expectations.",
-        )
+
+    _record_warnings(warnings)
+    return section
 
 
 def assess_learning_curve(
     adata, spike_size: float = 0.5, deviation_size: float = 0.25, monotonicity_cutoff: float = 0.1
 ):
-    global report_warnings
+    """Render the convergence section; all numbers come from
+    report_metrics.compute_convergence.  Returns the JSON convergence section."""
     display(Markdown("## Assessing convergence of the algorithm"))
     plot_learning_curve(adata)
+
+    section, warnings = report_metrics.compute_convergence(
+        adata, spike_size=spike_size, deviation_size=deviation_size, monotonicity_cutoff=monotonicity_cutoff
+    )
+
     if "learning_curve_train_elbo" not in adata.uns.keys():
-        return
+        _record_warnings(warnings)
+        return section
     display(
         Markdown(
             '*<span style="color:gray">The learning curve tells us about the progress of the algorithm in '
@@ -545,88 +601,25 @@ def assess_learning_curve(
         )
     )
 
-    if adata.uns["learning_curve_train_epoch"][-1] < 50:
+    if not section["computed"]:
         display(Markdown("Short run.  Will not analyze the learning curve."))
-        report_warnings.append(f"Short run of only {adata.uns['learning_curve_train_epoch'][-1]} epochs")
-        return
+        _record_warnings(warnings)
+        return section
 
-    train_elbo_min_max = np.percentile(adata.uns["learning_curve_train_elbo"], q=[5, 95])
-    train_elbo_range = train_elbo_min_max.max() - train_elbo_min_max.min()
-
-    # look only from epoch 45 onward for spikes in train ELBO
-    large_spikes_in_train = np.any(
-        (adata.uns["learning_curve_train_elbo"][46:] - adata.uns["learning_curve_train_elbo"][45:-1])
-        < -train_elbo_range * spike_size
-    )
-
-    second_half_train_elbo = adata.uns["learning_curve_train_elbo"][
-        (len(adata.uns["learning_curve_train_elbo"]) // 2) :
-    ]
-    large_deviation_in_train = np.any(
-        second_half_train_elbo < np.median(second_half_train_elbo) - train_elbo_range * deviation_size
-    )
-
-    half = len(adata.uns["learning_curve_train_elbo"]) // 2
-    threequarter = len(adata.uns["learning_curve_train_elbo"]) * 3 // 4
-    typical_end_variation = np.std(adata.uns["learning_curve_train_elbo"][half:threequarter])
-    low_end_in_train = (
-        adata.uns["learning_curve_train_elbo"][-1]
-        < adata.uns["learning_curve_train_elbo"].max() - 5 * typical_end_variation
-    )
-
-    # look only from epoch 45 onward for spikes in train ELBO
-    non_monotonicity = (
-        (adata.uns["learning_curve_train_elbo"][46:] - adata.uns["learning_curve_train_elbo"][45:-1])
-        < -3 * typical_end_variation
-    ).sum() / len(adata.uns["learning_curve_train_elbo"])
-    non_monotonic = non_monotonicity > monotonicity_cutoff
-
-    def windowed_cumsum(x, n=20):
-        return np.array([np.cumsum(x[i : (i + n)])[-1] for i in range(len(x) - n)])
-
-    windowsize = 20
-    tracking_trace = windowed_cumsum(
-        adata.uns["learning_curve_train_elbo"][1:] - adata.uns["learning_curve_train_elbo"][:-1], n=windowsize
-    )
-    big_dip = -1 * (adata.uns["learning_curve_train_elbo"][-1] - adata.uns["learning_curve_train_elbo"][5]) / 10
-    backtracking = tracking_trace.min() < big_dip
-    backtracking_ind = np.argmin(tracking_trace) + windowsize
-
-    halftest = len(adata.uns["learning_curve_test_elbo"]) // 2
-    threequartertest = len(adata.uns["learning_curve_test_elbo"]) * 3 // 4
-    typical_end_variation_test = np.std(adata.uns["learning_curve_test_elbo"][halftest:threequartertest])
-    runaway_test = (
-        adata.uns["learning_curve_test_elbo"][-1]
-        < adata.uns["learning_curve_test_elbo"].max() - 4 * typical_end_variation_test
-    )
-
-    non_convergence = (
-        np.mean(
-            [
-                adata.uns["learning_curve_train_elbo"][-1] - adata.uns["learning_curve_train_elbo"][-2],
-                adata.uns["learning_curve_train_elbo"][-2] - adata.uns["learning_curve_train_elbo"][-3],
-            ]
-        )
-        > 2 * typical_end_variation
-    )
-
+    checks = section["checks"]
     display(Markdown("**Automated assessment** --------"))
-    if large_spikes_in_train:
-        report_warnings.append("Large spikes in training ELBO.")
+    if checks["large_spikes_in_train_elbo"]:
         display(Markdown("- *WARNING*: Large spikes detected in the training ELBO."))
-    if large_deviation_in_train:
-        report_warnings.append("Large deviation in training ELBO from max value late in learning.")
+    if checks["large_deviation_in_train_elbo"]:
         display(
             Markdown(
                 "- *WARNING*: The training ELBO deviates quite a bit from "
                 "the max value during the second half of training."
             )
         )
-    if low_end_in_train:
-        report_warnings.append("Large deviation in training ELBO from max value at end.")
+    if checks["low_end_in_train_elbo"]:
         display(Markdown("- The training ELBO deviates quite a bit from the max value at the last epoch."))
-    if non_monotonic:
-        report_warnings.append("Non-monotonic training ELBO.")
+    if checks["non_monotonic_train_elbo"]:
         display(
             Markdown(
                 "- We typically expect to see the training ELBO increase almost "
@@ -634,18 +627,16 @@ def assess_learning_curve(
                 "motion than we like to see."
             )
         )
-    if backtracking:
-        report_warnings.append("Back-tracking in training ELBO.")
+    if checks["backtracking_train_elbo"]:
         display(
             Markdown(
                 "- We typically expect to see the training ELBO increase almost "
                 "monotonically.  This curve seems to have a concerted "
-                f"period of motion in the wrong direction near epoch {backtracking_ind}. "
+                f"period of motion in the wrong direction near epoch {checks['backtracking_epoch']}. "
                 f"If this is early in training, this is probably okay."
             )
         )
-    if runaway_test:
-        report_warnings.append("Final test ELBO is much lower than the max test ELBO.")
+    if checks["runaway_test_elbo"]:
         display(
             Markdown(
                 "- We hope to see the test ELBO follow the training ELBO, "
@@ -656,8 +647,7 @@ def assess_learning_curve(
                 "value during training. The output could be suboptimal."
             )
         )
-    if non_convergence:
-        report_warnings.append("Non-convergence of training ELBO.")
+    if checks["non_convergence_train_elbo"]:
         display(
             Markdown(
                 "- We typically expect to see the training ELBO come to a "
@@ -667,7 +657,8 @@ def assess_learning_curve(
         )
 
     display(Markdown("**Summary**:"))
-    if large_spikes_in_train or large_deviation_in_train:
+    verdict = section["verdict"]
+    if verdict == "unusual":
         display(
             Markdown(
                 "This is unusual behavior, and a reduced --learning-rate "
@@ -675,7 +666,7 @@ def assess_learning_curve(
                 "rate and compare the results."
             )
         )
-    elif low_end_in_train or non_monotonic or runaway_test:
+    elif verdict == "slightly_unusual":
         display(
             Markdown(
                 "This is slightly unusual behavior, and a reduced "
@@ -683,7 +674,7 @@ def assess_learning_curve(
                 "with half the current learning rate to compare the results."
             )
         )
-    elif non_convergence:
+    elif verdict == "non_convergence":
         display(
             Markdown(
                 "This is slightly unusual behavior, and more training "
@@ -693,6 +684,9 @@ def assess_learning_curve(
         )
     else:
         display(Markdown("This learning curve looks normal."))
+
+    _record_warnings(warnings)
+    return section
 
 
 def plot_learning_curve(adata):
@@ -735,39 +729,24 @@ def plot_learning_curve(adata):
 
 
 def assess_count_removal_per_gene(adata, raw_full_adata, input_layer_key="raw", r_squared_cutoff=0.5, extended=True):
-
-    global report_warnings
+    """Render the per-gene count-removal section; all numbers come from
+    report_metrics.compute_per_gene.  Returns the JSON per_gene section."""
     display(Markdown("## Examine count removal per gene"))
 
     # how well does it correlate with our expectation about the ambient RNA profile?
-    cells = adata.obs["cell_probability"] > 0.5
-    counts = np.array(raw_full_adata.X.sum(axis=1)).squeeze()
-    clims = [
-        adata.obs[f"n_{input_layer_key}"][~cells].mean() / 2,
-        np.percentile(adata.obs[f"n_{input_layer_key}"][cells].values, q=2),
-    ]
-    # if all are called "cells" then clims[0] will be a nan
-    if np.isnan(clims[0]):
-        clims[0] = counts.min()
-    if "approximate_ambient_profile" in adata.uns.keys():
-        approximate_ambient_profile = adata.uns["approximate_ambient_profile"]
-    else:
-        empty_count_matrix = raw_full_adata[(counts > clims[0]) & (counts < clims[1])].X
-        if empty_count_matrix.shape[0] > 100:
-            approximate_ambient_profile = np.array(
-                raw_full_adata[(counts > clims[0]) & (counts < clims[1])].X.mean(axis=0)
-            ).squeeze()
-        else:
-            # a very rare edge case I've seen once
-            display(
-                Markdown(
-                    "Having some trouble finding the empty droplets via heuristics. "
-                    'The "approximate background estimated from empty droplets" may be inaccurate.'
-                )
+    section, warnings, aux = report_metrics.compute_per_gene(
+        adata, raw_full_adata, input_layer_key=input_layer_key, r_squared_cutoff=r_squared_cutoff
+    )
+    if aux["ambient_profile_unreliable"]:
+        # a very rare edge case I've seen once
+        display(
+            Markdown(
+                "Having some trouble finding the empty droplets via heuristics. "
+                'The "approximate background estimated from empty droplets" may be inaccurate.'
             )
-            approximate_ambient_profile = np.array(raw_full_adata[counts < clims[1]].X.mean(axis=0)).squeeze()
-        approximate_ambient_profile = approximate_ambient_profile / approximate_ambient_profile.sum()
-    y = adata.var["n_removed"] / adata.var["n_removed"].sum()
+        )
+    approximate_ambient_profile = aux["approximate_ambient_profile"]
+    y = aux["y"]
     maxval = (approximate_ambient_profile / approximate_ambient_profile.sum()).max()
 
     def _plot_identity(maxval):
@@ -800,27 +779,15 @@ def assess_count_removal_per_gene(adata, raw_full_adata, input_layer_key="raw", 
         plt.tight_layout()
         plt.show()
 
-    cutoff = 1e-6
-    logic = np.logical_not((approximate_ambient_profile < cutoff) | (y < cutoff))
-    r_squared_result = scipy.stats.pearsonr(np.log(approximate_ambient_profile[logic]), np.log(y[logic]))
-    if hasattr(r_squared_result, "statistic"):
-        # scipy version 1.9.0+
-        r_squared = r_squared_result.statistic
-    else:
-        r_squared = r_squared_result[0]
+    r_squared = aux["r_squared"]
     display(Markdown(f"Pearson correlation coefficient for the above is {r_squared:.4f}"))
-    if r_squared > r_squared_cutoff:
+    if section["meets_expectation"]:
         display(Markdown("This meets expectations."))
     else:
-        report_warnings.append(
-            "Per-gene removal does not closely match a naive estimate "
-            "of ambient RNA from empty droplets.  Does it look like "
-            "CellBender correctly identified the empty droplets?"
-        )
         display(Markdown("WARNING: This deviates from expectations, and may indicate that the run did not go well"))
 
     percentile = 90
-    genecount_lowlim = int(np.percentile(adata.var[f"n_{input_layer_key}"], q=percentile))
+    genecount_lowlim = aux["genecount_lowlim"]
     display(
         Markdown(
             "### Table of top genes removed\n\nRanked by fraction removed, "
@@ -839,10 +806,7 @@ def assess_count_removal_per_gene(adata, raw_full_adata, input_layer_key="raw", 
         )
     )
 
-    for g in adata.var[
-        (adata.var[f"n_{input_layer_key}_cells"] > genecount_lowlim) & (adata.var["fraction_removed"] > 0.8)
-    ].index:
-        report_warnings.append(f"Expression of gene {g} decreases quite a bit")
+    for g in section["high_removal_genes"]:
         display(
             Markdown(
                 f"**WARNING**: The expression of the highly-expressed "
@@ -850,6 +814,8 @@ def assess_count_removal_per_gene(adata, raw_full_adata, input_layer_key="raw", 
                 f"Check to ensure this makes sense!"
             )
         )
+
+    _record_warnings(warnings)
 
     if extended:
         plt.figure(figsize=(12, 4))
@@ -866,6 +832,8 @@ def assess_count_removal_per_gene(adata, raw_full_adata, input_layer_key="raw", 
         plt.ylabel("Fraction of counts remaining")
         plt.title("Genes: removal of counts\nfrom (inferred) cell-containing droplets")
         plt.show()
+
+    return section
 
 
 def plot_counts_and_probs_per_cell(adata, input_layer_key="raw"):

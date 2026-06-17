@@ -78,7 +78,7 @@ Run ``remove-background`` on the dataset using the following command
 
 (The output filename "output.h5" can be replaced with a filename of choice.)
 
-This command will produce nine output files:
+This command will produce ten output files:
 
 * ``output_report.html``: HTML report including plots and commentary, along with any
   warnings or suggestions for improved parameter settings.
@@ -95,6 +95,12 @@ This command will produce nine output files:
 * ``output.log``: Log file produced by the ``cellbender remove-background`` run.
 * ``output_metrics.csv``: Metrics describing the run, potentially to be used to flag
   problematic runs when using CellBender as part of a large-scale automated pipeline.
+* ``output_metrics.json``: Structured, machine-readable summary metrics describing the run.
+  This contains the same numbers shown in ``output_report.html`` (count removal, cell calling,
+  convergence diagnostics, per-gene removal, and warnings), organized into a stable schema
+  with a ``schema_version`` field, and is the recommended surface for automated QC gating and
+  multi-sample comparison.  The schema is defined in
+  ``cellbender/remove_background/metrics_schema.json``.
 * ``ckpt.tar.gz``: Checkpoint file which contains the trained model and the full posterior.
 * ``output_posterior.h5``: The full posterior probability of noise counts.  This is
   not normally used downstream.

@@ -44,7 +44,7 @@ optional-dependencies.dev = {file = ["requirements-dev.txt"]}
 optional-dependencies.docs = {file = ["requirements-rtd.txt"]}
 
 [tool.setuptools.package-data]
-"*" = ["cellbender.remove_background.report.ipynb"]
+"*" = ["cellbender.remove_background.report.ipynb", "cellbender.remove_background.metrics_schema.json"]
 
 [tool.setuptools-git-versioning]
 enabled = true
